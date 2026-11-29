@@ -1,0 +1,53 @@
+#!/bin/zsh
+# movie3d-stream — 边转边播：启动转换 + 实时流服务 + USB 端口映射
+# 用法: movie3d-stream <视频文件> [movie3d 参数]
+set -e
+PROJECT="${0:A:h:h}"
+ROOT="${VIDEO3D_STREAM_DIR:-$PROJECT/stream}"
+PORT="${VIDEO3D_PORT:-8090}"
+PY="${VIDEO3D_PY:-$HOME/miniforge3/envs/iw3/bin/python}"
+ADB="${VIDEO3D_ADB:-$HOME/tools/platform-tools/adb}"
+MOVIE3D="${0:A:h}/movie3d"
+IN="$1"
+if [[ -z "$IN" ]]; then echo "用法: movie3d-stream <视频文件> [参数...]"; exit 1; fi
+if [[ ! -f "$IN" ]]; then echo "找不到文件: $IN"; exit 1; fi
+IN="$(cd "$(dirname "$IN")" && pwd)/$(basename "$IN")"
+shift || true
+NAME="$(basename "${IN%.*}")_3D_SBS.mp4"
+OUT="$ROOT/$NAME"
+mkdir -p "$ROOT"
+
+# 1) 实时流服务（Range + chunked live + 根地址索引页）
+if ! lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; then
+  nohup /usr/bin/python3 "$PROJECT/server/serve_range.py" "$ROOT" $PORT 0.0.0.0 \
+    > "$ROOT/server.log" 2>&1 &
+  sleep 1
+fi
+
+# 2) 转换（只有成功才写 .done 标记；已有成品/半成品绝不静默覆盖）
+if [[ -s "$OUT" && -e "$OUT.done" ]]; then
+  echo "[movie3d-stream] 已存在完成文件，跳过转换 → $OUT"
+elif [[ -s "$OUT" && "${VIDEO3D_FORCE:-0}" != "1" ]]; then
+  echo "[movie3d-stream] 已存在未完成文件，未覆盖 → $OUT"
+  echo "  确认要从头重转：VIDEO3D_FORCE=1 movie3d-stream <文件>"
+else
+  rm -f "$OUT" "$OUT.done" "$OUT.finalizing" "$OUT.fragmented"
+  nohup env PATH="$(dirname "$PY"):$PATH" \
+    "$PROJECT/bin/_convert_and_mark" "$MOVIE3D" "$OUT" "$ROOT/convert.log" "$IN" "$@" \
+    >/dev/null 2>&1 &
+  echo "[movie3d-stream] 转换已启动 → $OUT"
+fi
+
+# 3) USB 端口映射（若头显已连）
+if [ -x "$ADB" ] && "$ADB" devices 2>/dev/null | grep -q "device$"; then
+  "$ADB" reverse tcp:$PORT tcp:$PORT >/dev/null 2>&1 && echo "[movie3d-stream] USB 端口已映射"
+else
+  echo "[movie3d-stream] 未检测到 USB 设备（仍可用局域网）"
+fi
+
+IP=$(ipconfig getifaddr en1 2>/dev/null || ipconfig getifaddr en0 2>/dev/null)
+echo ""
+echo "Quest 浏览器打开（USB，推荐）:"
+echo "  http://localhost:$PORT/"
+echo "局域网:"
+echo "  http://$IP:$PORT/"

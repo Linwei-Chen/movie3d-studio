@@ -1,0 +1,53 @@
+#!/bin/zsh
+# movie3d — 2D 电影 → SBS 3D（基于 nunif/iw3 的成熟合成模型）
+# 用法: movie3d <视频文件> [iw3 参数，如 -d 2.5 / --depth-model VDA_Stream_S]
+set -e
+NUNIF="${VIDEO3D_NUNIF:-$HOME/tools/nunif}"
+PY="${VIDEO3D_PY:-$HOME/miniforge3/envs/iw3/bin/python}"
+IN="$1"
+if [[ -z "$IN" ]]; then echo "用法: movie3d <视频文件> [iw3 参数...]"; exit 1; fi
+if [[ ! -f "$IN" ]]; then echo "找不到文件: $IN"; exit 1; fi
+IN="$(cd "$(dirname "$IN")" && pwd)/$(basename "$IN")"
+shift
+OUT="${IN%.*}_3D_SBS.mp4"
+ARGS=("$@")
+
+# 允许调用方（movie3d-stream / 脚本）用 -o 覆盖输出路径
+for ((i = 1; i <= $#ARGS; i++)); do
+  case "${ARGS[i]}" in
+    -o|--output)
+      if (( i < $#ARGS )); then OUT="${ARGS[i+1]}"; fi
+      ;;
+  esac
+done
+
+# 4K+ 源: SBS 宽度达 7680，超出 H.264 解码器规格 → 自动用硬件 HEVC
+CODEC=()
+HAS_CODEC=0
+for arg in "${ARGS[@]}"; do
+  case "$arg" in
+    -vc|--video-codec|-vc=*|--video-codec=*) HAS_CODEC=1 ;;
+  esac
+done
+if (( HAS_CODEC == 0 )); then
+  W=$("$PY" -c 'import av,sys; c=av.open(sys.argv[1]); print(c.streams.video[0].width)' "$IN" 2>/dev/null) || W=0
+  if (( ${W:-0} >= 3000 )); then CODEC=(-vc hevc_videotoolbox); fi
+fi
+
+export PATH="$(dirname "$PY"):$PATH"
+cd "$NUNIF"
+
+set +e
+"$PY" -m iw3 -i "$IN" -o "$OUT" \
+  --depth-model Any_V2_S --method row_flow --synthetic-view right \
+  --batch-size 4 --max-fps 60 --crf 20 --ema-normalize \
+  "${CODEC[@]}" -y "${ARGS[@]}"
+RC=$?
+set -e
+if (( RC != 0 )); then exit $RC; fi
+
+# iw3 写的是分片 MP4（为了边转边播），完成后重封装成标准 MP4，
+# 否则 Skybox 等播放器读不到完整索引，会打不开或显示 0:00。
+"${0:A:h}/_remux_faststart" "$OUT" || \
+  echo "[movie3d] 警告：faststart 重封装失败，保留分片 MP4（可播放，拖动可能受限）" >&2
+exit 0

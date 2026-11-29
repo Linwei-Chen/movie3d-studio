@@ -1,0 +1,14 @@
+#!/bin/zsh
+# _convert_and_mark <movie3d> <输出文件> <日志> <输入> [movie3d 参数...]
+# 供 movie3d-stream 后台调用：转换成功才写 .done 标记。
+MOVIE3D="$1"
+OUT="$2"
+LOG="$3"
+IN="$4"
+shift 4
+mkdir -p "${OUT:h}"
+if "$MOVIE3D" "$IN" -o "$OUT" "$@" > "$LOG" 2>&1; then
+  touch "$OUT.done"
+else
+  echo "[convert failed]" >> "$LOG"
+fi

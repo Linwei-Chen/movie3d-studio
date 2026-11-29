@@ -1,0 +1,43 @@
+#!/bin/zsh
+# _remux_faststart <mp4>
+# 把分片 MP4 无损重封装为 moov 在文件头部的标准 MP4，便于 Skybox 等播放器直接打开。
+# 失败时保留原文件，返回 1。
+set -e
+FFMPEG="${VIDEO3D_FFMPEG:-$HOME/miniforge3/envs/iw3/bin/ffmpeg}"
+FILE="$1"
+[[ -n "$FILE" && -f "$FILE" ]] || exit 0
+case "$FILE" in
+  *.mp4|*.m4v|*.mov) ;;
+  *) exit 0 ;;
+esac
+FRAG="${FILE}.fragmented"
+[[ -x "$FFMPEG" ]] || {
+  echo "[remux] 找不到 ffmpeg: $FFMPEG" >&2
+  : > "$FRAG"
+  exit 1
+}
+
+SIZE=$(stat -f%z "$FILE")
+FREE_KB=$(df -k "$(dirname "$FILE")" | awk 'NR==2 {print $4}')
+# 需要约 1.1 倍文件大小的临时空间；不足时宁可保留分片文件，也不要把磁盘写满。
+if (( FREE_KB * 1024 < SIZE + SIZE / 10 + 104857600 )); then
+  echo "[remux] 磁盘剩余空间不足，跳过 faststart 重封装" >&2
+  : > "$FRAG"
+  exit 1
+fi
+
+TMP="${FILE}.remux.mp4"
+MARKER="${FILE}.finalizing"
+: > "$MARKER"
+trap 'rm -f "$MARKER"' EXIT
+if "$FFMPEG" -hide_banner -loglevel error -i "$FILE" -map 0 -c copy \
+     -movflags +faststart -y "$TMP"; then
+  mv "$TMP" "$FILE"
+  rm -f "$FRAG"
+  echo "[remux] 已重封装为可拖动 MP4: $FILE"
+else
+  rm -f "$TMP"
+  : > "$FRAG"
+  echo "[remux] 重封装失败，保留原文件: $FILE" >&2
+  exit 1
+fi

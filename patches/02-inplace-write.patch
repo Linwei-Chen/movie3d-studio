@@ -1,0 +1,21 @@
+--- nunif/utils/video/processor.py.orig	2026-11-23 19:10:51
++++ nunif/utils/video/processor.py	2026-11-23 19:14:18
+@@ -66,7 +66,8 @@
+ 
+ 
+ def make_temporary_file_path(output_path):
+-    return path.join(path.dirname(output_path), "_tmp_" + path.basename(output_path))
++    # write in place so the file is playable while it is still growing
++    return output_path
+ 
+ 
+ def make_error_file_path(output_path):
+@@ -504,7 +505,7 @@
+     if isinstance(device, str):
+         device = torch.device(device)
+ 
+-    output_path_tmp = path.join(path.dirname(output_path), "_tmp_" + path.basename(output_path))
++    output_path_tmp = output_path   # write in place: playable while growing (fragmented mp4)
+     output_container = av.open(output_path_tmp, "w", options=config.container_options)
+     unmux_packets = []
+ 

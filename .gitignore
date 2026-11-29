@@ -1,0 +1,32 @@
+# macOS
+.DS_Store
+._*
+
+# SwiftPM / Xcode
+app/.build/
+app/.build-test/
+app/dist/
+*.xcodeproj
+*.xcworkspace
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# 转换产物与运行数据
+stream/*
+!stream/.gitkeep
+examples/*
+!examples/.gitkeep
+*.part.mp4
+*.remux.mp4
+*.log
+state.json
+
+# 编辑器
+.idea/
+.vscode/
+*.swp

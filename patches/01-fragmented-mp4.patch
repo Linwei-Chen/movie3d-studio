@@ -1,0 +1,20 @@
+--- iw3/utils.py.orig	2026-11-23 19:10:51
++++ iw3/utils.py	2026-11-23 19:10:51
+@@ -1601,7 +1601,7 @@
+             pix_fmt=args.pix_fmt,
+             colorspace=args.colorspace,
+             options=make_video_codec_option(args, input_filename),
+-            container_options={"movflags": "+faststart"} if args.video_format == "mp4" else {},
++            container_options={"movflags": "+frag_keyframe+empty_moov+default_base_moof"} if args.video_format == "mp4" else {},
+         )
+ 
+     if args.low_vram:
+@@ -2438,7 +2438,7 @@
+         pix_fmt=args.pix_fmt,
+         colorspace=args.colorspace,
+         options=make_video_codec_option(args),
+-        container_options={"movflags": "+faststart"} if args.video_format == "mp4" else {},
++        container_options={"movflags": "+frag_keyframe+empty_moov+default_base_moof"} if args.video_format == "mp4" else {},
+     )
+     video_config.output_colorspace = config.output_colorspace
+     video_config.output_color_trc = config.output_color_trc

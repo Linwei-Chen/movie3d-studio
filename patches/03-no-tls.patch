@@ -1,0 +1,14 @@
+--- iw3/player/server.py.orig	2026-11-23 20:54:44
++++ iw3/player/server.py	2026-11-23 20:54:44
+@@ -142,6 +142,11 @@
+     state = ServerState(args)
+     app.state.server_state = state
+     app.state.media_library = MediaLibrary(state) if enable_media_library else None
++    if os.environ.get("IW3_NO_TLS") == "1":
++        # plain HTTP for adb-reverse USB access: http://localhost is still a
++        # secure context in Chromium, so WebXR keeps working
++        cert_file = None
++        key_file = None
+     config = create_hypercorn_config(
+         bind_addr=bind_addr,
+         port=port,
