@@ -26,6 +26,9 @@ final class SettingsViewController: NSViewController {
     private let portField = Theme.textField("", mono: true)
     private let streamDirField = Theme.textField(mono: true)
     private let bindLANCheck = Theme.checkbox("允许局域网访问（关闭则仅本机 / USB）", target: nil, action: nil)
+    private let bindLANWarning = Theme.wrappedLabel(
+        "同一 Wi-Fi 下的任何人都能打开串流页并播放/下载视频；只建议在可信网络开启。",
+        size: 10, color: .systemOrange)
     private let autoStartCheck = Theme.checkbox("串流任务开始时自动启动服务", target: nil, action: nil)
 
     private let engineStatus = Theme.label("", size: 12, color: .secondaryLabelColor)
@@ -123,10 +126,13 @@ final class SettingsViewController: NSViewController {
         let streamDirRow = pathRow(title: "串流目录", field: streamDirField, index: 6)
         pathFields.append(streamDirField)
         pathIsDirectory.append(true)
+        bindLANCheck.target = self
+        bindLANCheck.action = #selector(bindLANChanged)
         scrollStack.add(makeCard(title: "Quest 串流", rows: [
             portRow,
             streamDirRow,
             bindLANCheck,
+            bindLANWarning,
             autoStartCheck,
             Theme.label("默认端口 8090；改端口后需在「Quest 串流」里停止并重新启动服务。", size: 11, color: .secondaryLabelColor),
         ]))
@@ -196,6 +202,7 @@ final class SettingsViewController: NSViewController {
         portField.stringValue = String(settings.streamPort)
         streamDirField.stringValue = PathRules.expand(settings.streamDir)
         bindLANCheck.state = settings.streamBindLAN ? .on : .off
+        bindLANWarning.isHidden = !settings.streamBindLAN
         autoStartCheck.state = settings.streamAutoStart ? .on : .off
 
         presetPopup.removeAllItems()
@@ -219,6 +226,10 @@ final class SettingsViewController: NSViewController {
             engineStatus.stringValue = "环境异常：" + report.failedTitles.joined(separator: "、")
             engineStatus.textColor = .systemRed
         }
+    }
+
+    @objc private func bindLANChanged() {
+        bindLANWarning.isHidden = bindLANCheck.state != .on
     }
 
     @objc private func choosePath(_ sender: NSButton) {
@@ -273,6 +284,7 @@ final class SettingsViewController: NSViewController {
         settings.streamPort = port
         settings.streamDir = streamDirField.stringValue
         settings.streamBindLAN = bindLANCheck.state == .on
+        bindLANWarning.isHidden = !settings.streamBindLAN
         settings.streamAutoStart = autoStartCheck.state == .on
         if presetPopup.indexOfSelectedItem >= 0,
            presetPopup.indexOfSelectedItem < model.presets.count {

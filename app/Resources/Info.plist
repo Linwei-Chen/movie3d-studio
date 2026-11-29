@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key>
     <string>Movie3D Studio</string>
     <key>CFBundleIdentifier</key>
-    <string>com.chenlinwei.movie3dstudio</string>
+    <string>com.movie3dstudio.app</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleShortVersionString</key>

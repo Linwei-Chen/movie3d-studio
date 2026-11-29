@@ -71,6 +71,9 @@ CRF 20、batch 16、最大 60 fps、左右全宽 SBS。可在「预设」和任�
 
 同一 Wi-Fi 下，打开 App 显示的 `http://<Mac-IP>:8090/`（设置里可关闭局域网绑定）。
 
+> 注意：局域网串流没有密码，同一网络下的任何人都能打开串流页并播放/下载里面的
+> 视频。只在可信网络开启；在公共 Wi-Fi 或宿舍/办公室网络建议关闭，改用 USB。
+
 **边转边播**：用「Quest 边转边播」预设添加任务，转换的同时就能在头显里看，
 不用等整部转完。转换中的文件在索引页标「转换中 · 边转边播」。
 转换速度需高于片源帧率，24fps 电影余量充足，45/60fps 素材余量较小。
@@ -161,14 +164,14 @@ cd app && ./test.sh             # 36 个核心单测（Swift Testing）
 cd bridge && python3 test_runner.py  # 18 个桥接单测
 ```
 
-本机只有 Xcode Command Line Tools，没有 Xcode，因此：
+项目构建环境只有 Xcode Command Line Tools，没有 Xcode，因此：
 
 - UI 使用 AppKit 纯代码布局（SwiftUI 的 `@Observable` 宏需要 Xcode 的宏插件）。
 - 单元测试使用 Swift Testing（CLT 不带 XCTest）。
 - App 为 ad-hoc 签名，未做公证；分享给他人时需要对方右键打开，或后续配置
   `CODESIGN_IDENTITY` 做正式签名/公证。
 
-## 实测性能（M5 Ultra / 256GB）
+## 实测性能（Apple Silicon 测试机）
 
 | 场景 | 吞吐 | 说明 |
 |---|---|---|
