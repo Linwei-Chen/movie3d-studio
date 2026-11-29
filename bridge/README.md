@@ -18,9 +18,9 @@ App 与 iw3 之间的桥接进程。它在同一个 Python 进程里加载 iw3�
   "output": "/path/out_3D_SBS.mp4",
   "temp_output": "/path/out_3D_SBS.part.mp4",
   "log": "/path/job.log",
-  "nunif": "/Users/me/tools/nunif",
-  "ffmpeg": "/Users/me/miniforge3/envs/iw3/bin/ffmpeg",
-  "ffprobe": "/Users/me/miniforge3/envs/iw3/bin/ffprobe",
+  "nunif": "/path/to/nunif",
+  "ffmpeg": "/path/to/miniforge3/envs/iw3/bin/ffmpeg",
+  "ffprobe": "/path/to/miniforge3/envs/iw3/bin/ffprobe",
   "duration": 7200.0,
   "stream": false,
   "args": ["-i", "…", "-o", "…", "--yes", "…"]
