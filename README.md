@@ -13,10 +13,19 @@ row_flow 合成，Apple Silicon（MPS）原生运行。
 
 ### 1. 打开 App
 
+要求：Apple Silicon Mac、macOS 14+、已安装 Xcode Command Line Tools。
+首次使用先运行安装脚本（会创建 conda 环境、克隆并补丁 iw3、安装 adb）：
+
 ```bash
+git clone https://github.com/Linwei-Chen/movie3d-studio.git
+cd movie3d-studio
+./setup.sh
 app/build.sh                    # 编译并组装 app/dist/Movie3D Studio.app
 open "app/dist/Movie3D Studio.app"
 ```
+
+如果已经有可用的 Python/iw3 环境，可以在 App 的「设置」和「环境检查」里指定路径，
+跳过 `setup.sh`。
 
 也可以直接把 App 拖进「应用程序」。首次打开如果被 Gatekeeper 拦截，
 右键 App →「打开」，或执行：
