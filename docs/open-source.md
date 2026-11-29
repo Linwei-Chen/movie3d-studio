@@ -34,7 +34,7 @@
 ## 后续更新
 
 ```bash
-cd /Users/chenlinwei/Documents/code/video3d
+cd /path/to/movie3d-studio
 git add -A
 git commit -m "说明本次改动"
 git push
