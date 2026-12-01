@@ -10,14 +10,20 @@ public enum PathRules {
         (path as NSString).expandingTildeInPath
     }
 
-    public static func isCandidate(_ url: URL) -> Bool {
+    /// 只根据文件名判断，不访问磁盘。批量扫描文件夹时先用这个快速过滤，
+    /// 已由 DirectoryEnumerator 确认是普通文件的 URL 不必再 fileExists。
+    public static func isCandidateName(_ url: URL) -> Bool {
         let name = url.lastPathComponent
         guard !name.hasPrefix(".") else { return false }
         let lower = name.lowercased()
         guard !lower.contains("_3d_sbs"), !lower.contains("[3d_sbs]"),
               !lower.contains(".part."), !lower.contains(".remux."),
               !lower.hasSuffix(".done"), !lower.hasSuffix(".log") else { return false }
-        guard videoExtensions.contains(url.pathExtension.lowercased()) else { return false }
+        return videoExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    public static func isCandidate(_ url: URL) -> Bool {
+        guard isCandidateName(url) else { return false }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
               !isDir.boolValue else { return false }

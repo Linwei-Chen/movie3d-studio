@@ -28,6 +28,14 @@ final class PathRulesTests {
         #expect(PathRules.isCandidate(url))
     }
 
+    @Test("文件名过滤不访问磁盘")
+    func candidateNameDoesNotRequireExistingFile() {
+        let missing = tempDir.appendingPathComponent("not-yet-there.mkv")
+        #expect(PathRules.isCandidateName(missing))
+        #expect(!PathRules.isCandidate(missing))
+        #expect(!PathRules.isCandidateName(tempDir.appendingPathComponent("movie_3D_SBS.mp4")))
+    }
+
     @Test("拒绝已生成文件、临时文件和隐藏文件")
     func candidateRejectsGeneratedAndTemporaryFiles() throws {
         for name in ["movie_3D_SBS.mp4", "movie [3D_SBS].mp4",

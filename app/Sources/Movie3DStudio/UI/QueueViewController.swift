@@ -1,5 +1,4 @@
 import AppKit
-import UniformTypeIdentifiers
 import Movie3DCore
 
 final class QueueViewController: NSViewController {
@@ -19,6 +18,12 @@ final class QueueViewController: NSViewController {
         button.toolTip = "移除所有排队中和已中断的任务；正在转换/暂停的任务和已完成/失败的历史记录不受影响"
         return button
     }()
+    private lazy var removeSelectedButton: NSButton = {
+        let button = Theme.button("移除选中", target: self, action: #selector(removeSelected))
+        button.toolTip = "选中多个任务后点击移除，也可以按 Delete 键；正在转换/暂停的任务不会被移除"
+        button.isEnabled = false
+        return button
+    }()
     private lazy var startButton = Theme.button("开始队列", target: self, action: #selector(toggleQueue), prominent: true)
     private lazy var cancelButton = Theme.button("取消当前", target: self, action: #selector(cancelCurrent))
     private let gpuLabel = Theme.label("GPU", size: 11, color: .secondaryLabelColor)
@@ -31,9 +36,14 @@ final class QueueViewController: NSViewController {
 
     private var timer: Timer?
     private var cards: [UUID: JobCardView] = [:]
-    private var visibleIDs: [UUID] = []
-    private var signature = ""
+    private var emptyCard: NSView?
     private var presetSignature = ""
+    /// 多选状态只属于队列页；单选的主选中项仍写回 model.selectedJobID，供空格预览使用。
+    private var selection = Set<UUID>()
+    private var selectionAnchor: UUID?
+    private var visibleJobIDs: [UUID] = []
+    /// 一次导入很多文件时，分几轮创建卡片，避免主线程一口气建几百个 AppKit 视图。
+    private static let cardsPerBatch = 20
 
     init(model: AppModel) {
         self.model = model
@@ -46,6 +56,7 @@ final class QueueViewController: NSViewController {
         let root = QueueRootView()
         root.applyBackground(Theme.windowBackground)
         root.onPreviewSelected = { [weak self] in self?.previewSelected() }
+        root.onRemoveSelected = { [weak self] in self?.removeSelectedJobs() }
         view = root
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -66,14 +77,14 @@ final class QueueViewController: NSViewController {
         gpuPopup.controlSize = .small
         gpuPopup.font = .systemFont(ofSize: 11)
         gpuPopup.widthAnchor.constraint(equalToConstant: 76).isActive = true
-        gpuPopup.toolTip = "GPU 预算。自动=按前台 CPU/键鼠活动降速；纯 GPU 后台可能识别不到，建议用固定档位。固定档位越低，每批帧数越少、间隔越长。"
+        gpuPopup.toolTip = "GPU 预算（平均占用）。限速时按单帧短脉冲工作：8K 成片每帧约 0.3 秒，10% 档位就是忙 0.3 秒、停 3 秒；想进一步缩短单次脉冲，可降低深度计算高度或成片宽度上限。自动=按前台 CPU/键鼠活动降速。"
         gpuLabel.toolTip = gpuPopup.toolTip
         gpuStatusLabel.toolTip = "自动模式当前使用的预算"
         gpuStatusLabel.widthAnchor.constraint(equalToConstant: 62).isActive = true
         syncGPUPopup()
 
         let toolbar = Layout.horizontalStack(
-            [addFileButton, addFolderButton, clearQueueButton, Layout.spacer(),
+            [addFileButton, addFolderButton, removeSelectedButton, clearQueueButton, Layout.spacer(),
              gpuLabel, gpuPopup, gpuStatusLabel, startButton, cancelButton],
             spacing: 8
         )
@@ -154,67 +165,102 @@ final class QueueViewController: NSViewController {
                 return false
             }
         }
-        // 顺序变化不再重建整页卡片，只同步已有视图的排列；只有任务集合或状态变化才重建。
-        let ids = visible.map(\.id)
-        let newSignature = visible.map { "\($0.id.uuidString):\($0.state.rawValue)" }
-            .sorted().joined(separator: "|")
-        if newSignature != signature {
-            signature = newSignature
-            rebuild(visible)
-        } else if ids != visibleIDs {
-            syncCardOrder(visible)
-        }
-        visibleIDs = ids
+        // 只增删变化的卡片；添加 1 个文件时不再把已有的几十张卡全部重建。
+        visibleJobIDs = visible.map(\.id)
+        pruneSelection(visibleIDs: Set(visibleJobIDs))
+        syncCards(visible)
         for job in visible {
             cards[job.id]?.update(job: job)
-            cards[job.id]?.setSelected(model.selectedJobID == job.id)
         }
+        applySelection()
         refreshHeader()
         refreshStatus()
     }
 
-    private func rebuild(_ jobs: [Job]) {
-        scrollStack.removeAll()
-        cards.removeAll()
+    private func syncCards(_ jobs: [Job]) {
+        let wanted = Set(jobs.map(\.id))
+        let staleIDs = cards.keys.filter { !wanted.contains($0) }
+        for id in staleIDs {
+            guard let card = cards.removeValue(forKey: id) else { continue }
+            removeFromStack(card)
+        }
+
         if jobs.isEmpty {
-            let card = CardView()
-            let label = Theme.wrappedLabel(
-                "还没有任务。把电影拖进上面的区域，或点击“添加视频”。\n选中默认预设后点“开始队列”，转换会自动排队执行。",
-                size: 13
-            )
-            label.translatesAutoresizingMaskIntoConstraints = false
-            card.addSubview(label)
-            NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
-                label.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
-                label.topAnchor.constraint(equalTo: card.topAnchor, constant: 24),
-                label.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -24),
-            ])
-            scrollStack.add(card)
+            showEmptyCardIfNeeded()
             return
         }
-        for job in jobs {
-            let card = JobCardView(model: model, job: job)
-            card.onDetail = { [weak self] id in self?.openDetail(id) }
-            card.onSelect = { [weak self] in self?.focusForKeyboard() }
-            card.onQueueChanged = { [weak self] in self?.refresh() }
-            scrollStack.add(card)
-            cards[job.id] = card
+        removeEmptyCard()
+
+        var created = 0
+        for job in jobs where cards[job.id] == nil {
+            guard created < Self.cardsPerBatch else { break }
+            cards[job.id] = makeCard(for: job)
+            created += 1
+        }
+
+        let views = jobs.compactMap { cards[$0.id] }
+        if views.count < jobs.count {
+            // 还有卡片没建完：本轮回调里只做一小批，下一轮 run loop 继续。
+            DispatchQueue.main.async { [weak self] in self?.refresh() }
+            return
+        }
+        let current = scrollStack.stack.arrangedSubviews
+        let sameOrder = current.count == views.count
+            && zip(current, views).allSatisfy { pair in pair.0 === pair.1 }
+        if !sameOrder {
+            scrollStack.syncOrder(views)
         }
     }
 
-    private func syncCardOrder(_ jobs: [Job]) {
-        let views = jobs.compactMap { cards[$0.id] }
-        guard views.count == jobs.count,
-              views.count == scrollStack.stack.arrangedSubviews.count else { return }
-        scrollStack.syncOrder(views)
+    private func makeCard(for job: Job) -> JobCardView {
+        let card = JobCardView(model: model, job: job)
+        card.onDetail = { [weak self] id in self?.openDetail(id) }
+        card.onSelect = { [weak self] id, modifiers in
+            self?.handleSelection(id, modifiers: modifiers)
+            self?.focusForKeyboard()
+        }
+        card.onRemove = { [weak self] id in self?.removeFromCard(id) }
+        card.onQueueChanged = { [weak self] in self?.refresh() }
+        card.setSelected(selection.contains(job.id))
+        scrollStack.add(card)
+        return card
+    }
+
+    private func showEmptyCardIfNeeded() {
+        guard emptyCard == nil else { return }
+        let card = CardView()
+        let label = Theme.wrappedLabel(
+            "还没有任务。把电影拖进上面的区域，或点击“添加视频”。\n选中默认预设后点“开始队列”，转换会自动排队执行。",
+            size: 13
+        )
+        label.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
+            label.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
+            label.topAnchor.constraint(equalTo: card.topAnchor, constant: 24),
+            label.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -24),
+        ])
+        scrollStack.add(card)
+        emptyCard = card
+    }
+
+    private func removeEmptyCard() {
+        guard let card = emptyCard else { return }
+        removeFromStack(card)
+        emptyCard = nil
+    }
+
+    private func removeFromStack(_ view: NSView) {
+        scrollStack.stack.removeArrangedSubview(view)
+        view.removeFromSuperview()
     }
 
     private func refreshHeader() {
         let waiting = model.queuedJobs.count
         subtitleLabel.stringValue = "\(waiting) 个等待 · \(model.activeJobs.count) 个进行中"
             + (waiting > 1 ? " · 用 ↑↓ 调整顺序" : "")
-            + " · 选中后按空格预览"
+            + " · ⌘/⇧ 多选 · Delete 移除 · 空格预览"
         startButton.title = model.queueRunning
             ? (model.currentJobID == nil ? "暂停队列" : "完成当前后暂停")
             : "开始队列"
@@ -261,6 +307,118 @@ final class QueueViewController: NSViewController {
         presentAsSheet(controller)
     }
 
+    // MARK: - 多选与移除
+
+    /// 队列只显示排队中/进行中/暂停/已中断的任务；选中集合随可见任务收敛。
+    private func pruneSelection(visibleIDs: Set<UUID>) {
+        selection.formIntersection(visibleIDs)
+        if let anchor = selectionAnchor, !selection.contains(anchor) {
+            selectionAnchor = nil
+        }
+        if selection.isEmpty, let primary = model.selectedJobID, visibleIDs.contains(primary) {
+            // 从其他入口（例如新添加文件）设置的主选中项，这里让它显示为选中。
+            selection = [primary]
+            selectionAnchor = primary
+        }
+        if let primary = model.selectedJobID, !selection.contains(primary) {
+            model.selectedJobID = preferredSelectionID()
+        }
+    }
+
+    private func preferredSelectionID() -> UUID? {
+        if let anchor = selectionAnchor, selection.contains(anchor) { return anchor }
+        return visibleJobIDs.first { selection.contains($0) }
+    }
+
+    private func applySelection() {
+        for (id, card) in cards {
+            card.setSelected(selection.contains(id))
+        }
+        updateRemoveSelectedButton()
+    }
+
+    private func updateRemoveSelectedButton() {
+        let count = removableSelection().count
+        let title = count > 0 ? "移除选中 (\(count))" : "移除选中"
+        if removeSelectedButton.title != title {
+            removeSelectedButton.title = title
+        }
+        if removeSelectedButton.isEnabled != (count > 0) {
+            removeSelectedButton.isEnabled = count > 0
+        }
+    }
+
+    /// 点击卡片：普通点击单选，⌘ 点击加减选，⇧ 点击按当前顺序连选。
+    private func handleSelection(_ id: UUID, modifiers: NSEvent.ModifierFlags) {
+        let flags = modifiers.intersection(.deviceIndependentFlagsMask)
+        let result = QueueSelection.apply(
+            selection: selection,
+            anchor: selectionAnchor,
+            primary: model.selectedJobID,
+            clicked: id,
+            visibleIDs: visibleJobIDs,
+            command: flags.contains(.command),
+            shift: flags.contains(.shift)
+        )
+        selection = result.selection
+        selectionAnchor = result.anchor
+        if model.selectedJobID != result.primary {
+            model.selectedJobID = result.primary
+        }
+        applySelection()
+    }
+
+    /// 正在转换/暂停的任务不能中途移除；其余（排队中、已中断）都可以。
+    private func removableSelection() -> Set<UUID> {
+        selection.filter { id in
+            model.jobs.contains { $0.id == id && !$0.state.isActive }
+        }
+    }
+
+    private func removeFromCard(_ id: UUID) {
+        // 卡片在多选里时，「移除」按整批处理，避免用户以为只删了一个。
+        if selection.contains(id), selection.count > 1 {
+            removeJobs(selection)
+        } else {
+            removeJobs([id])
+        }
+    }
+
+    @objc private func removeSelected() {
+        removeSelectedJobs()
+    }
+
+    private func removeSelectedJobs() {
+        removeJobs(selection)
+    }
+
+    private func removeJobs(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let removable = ids.filter { id in
+            model.jobs.contains { $0.id == id && !$0.state.isActive }
+        }
+        guard !removable.isEmpty else {
+            NSSound.beep()
+            model.showToast("正在转换或暂停的任务不能移除")
+            return
+        }
+        model.removeJobs(removable)
+        selection.subtract(removable)
+        if let anchor = selectionAnchor, !selection.contains(anchor) {
+            selectionAnchor = nil
+        }
+        if let primary = model.selectedJobID, !selection.contains(primary) {
+            model.selectedJobID = preferredSelectionID()
+        }
+        let blocked = ids.count - removable.count
+        var message = "已移除 \(removable.count) 个任务"
+        if blocked > 0 {
+            message += "，\(blocked) 个正在转换/暂停的任务已保留"
+        }
+        model.showToast(message)
+        refresh()
+    }
+
     private func previewSelected() {
         guard let id = model.selectedJobID,
               let job = model.jobs.first(where: { $0.id == id }) else { return }
@@ -273,25 +431,15 @@ final class QueueViewController: NSViewController {
     }
 
     @objc private func addVideos() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.message = "选择要转换为 3D 的视频"
-        panel.allowedContentTypes = Self.videoTypes()
-        if panel.runModal() == .OK {
-            model.addFiles(panel.urls)
+        ImportBrowser.present(mode: .videos, from: self) { [weak self] urls in
+            self?.model.addFiles(urls)
         }
     }
 
     @objc private func addFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.message = "选择包含视频的文件夹"
-        if panel.runModal() == .OK, let url = panel.url {
-            model.addFolderInternal(url, recursive: model.settings.recursiveDefault)
+        ImportBrowser.present(mode: .folder, from: self) { [weak self] urls in
+            guard let self, let url = urls.first else { return }
+            self.model.addFolder(url)
         }
     }
 
@@ -358,20 +506,12 @@ final class QueueViewController: NSViewController {
         refresh()
     }
 
-    static func videoTypes() -> [UTType] {
-        var types: [UTType] = [.movie, .video, .mpeg4Movie, .quickTimeMovie, .mpeg2Video]
-        for ext in ["mkv", "ts", "m2ts", "avi", "webm", "wmv", "flv", "3gp", "ogv"] {
-            if let type = UTType(filenameExtension: ext), !types.contains(type) {
-                types.append(type)
-            }
-        }
-        return types
-    }
 }
 
 /// 队列页根视图：页面显示时拿到键盘焦点，按空格预览选中的原片。
 final class QueueRootView: NSView {
     var onPreviewSelected: (() -> Void)?
+    var onRemoveSelected: (() -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -393,13 +533,19 @@ final class QueueRootView: NSView {
             onPreviewSelected?()
             return
         }
+        // 51 = Delete/退格，117 = 向前删除。
+        if (event.keyCode == 51 || event.keyCode == 117), modifiers.isEmpty {
+            onRemoveSelected?()
+            return
+        }
         super.keyDown(with: event)
     }
 }
 
 final class JobCardView: NSView, NSGestureRecognizerDelegate {
     var onDetail: ((UUID) -> Void)?
-    var onSelect: (() -> Void)?
+    var onSelect: ((UUID, NSEvent.ModifierFlags) -> Void)?
+    var onRemove: ((UUID) -> Void)?
     var onQueueChanged: (() -> Void)?
 
     private let model: AppModel
@@ -560,10 +706,12 @@ final class JobCardView: NSView, NSGestureRecognizerDelegate {
     }
 
     /// 手柄区域的鼠标事件交给手柄自己处理，避免单击手势吞掉拖动。
+    /// 点在卡片空白处时由 mouseDown 处理，手势不重复触发（否则 ⌘ 点击会切换两次）。
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
                            shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
         let point = convert(event.locationInWindow, from: nil)
-        return !dragHandle.frame.contains(point)
+        if dragHandle.frame.contains(point) { return false }
+        return hitTest(point) !== self
     }
 
     func update(job: Job) {
@@ -627,17 +775,21 @@ final class JobCardView: NSView, NSGestureRecognizerDelegate {
     }
 
     @objc private func selectCard() {
-        model.selectedJobID = jobID
-        setSelected(true)
-        onSelect?()
+        notifySelection(with: NSApp.currentEvent)
+    }
+
+    private func notifySelection(with event: NSEvent?) {
+        let modifiers = event?.modifierFlags ?? []
+        onSelect?(jobID, modifiers)
     }
 
     override func mouseDown(with event: NSEvent) {
-        selectCard()
+        notifySelection(with: event)
         super.mouseDown(with: event)
     }
 
     func setSelected(_ selected: Bool) {
+        guard selected != isSelectedCard else { return }
         isSelectedCard = selected
         updateBorder()
     }
@@ -723,5 +875,5 @@ final class JobCardView: NSView, NSGestureRecognizerDelegate {
             model.previewSource(job)
         }
     }
-    @objc private func remove() { model.removeJobs([jobID]) }
+    @objc private func remove() { onRemove?(jobID) }
 }

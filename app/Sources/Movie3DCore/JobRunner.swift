@@ -64,11 +64,15 @@ public final class JobRunner {
         let nunif = PathRules.expand(settings.nunifPath)
         let output = job.outputPath
         let temp = job.options.stream ? output : job.tempPath
+        // 任务级覆盖优先；nil 表示跟随全局设置。
+        let maxOutputWidth = job.options.maxOutputWidth ?? settings.maxOutputWidth ?? 0
         let args = CommandBuilder.iw3Arguments(
             options: job.options,
             input: job.sourcePath,
             output: temp,
-            sourceWidth: job.meta?.width
+            sourceWidth: job.meta?.width,
+            sourceHeight: job.meta?.height,
+            maxOutputWidth: maxOutputWidth
         )
         let payload: [String: Any] = [
             "input": job.sourcePath,
@@ -83,6 +87,15 @@ public final class JobRunner {
             "throttle": settings.gpuAutoEnabled ? 1.0 : settings.gpuShareFraction,
             // App 内置了运行中可切换的 GPU 预算，必须串行提交才能保证限速准确。
             "throttle_managed": true,
+            "video_bitrate": CommandBuilder.hardwareVideoBitrate(
+                options: job.options,
+                sourceWidth: job.meta?.width ?? 0,
+                sourceHeight: job.meta?.height ?? 0,
+                maxOutputWidth: maxOutputWidth,
+                fps: job.meta?.fps ?? 30
+            ) ?? 0,
+            "video_crf": job.options.crf,
+            "video_preset": job.options.encoderPreset,
             "args": args,
         ]
         try? FileManager.default.createDirectory(

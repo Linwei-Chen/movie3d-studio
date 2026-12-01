@@ -77,6 +77,17 @@ final class AppModel {
     private var lastProgressSave = Date.distantPast
     private var toastToken = 0
     private var observers: [NSObjectProtocol] = []
+    /// ffprobe 是阻塞的外部进程，限制并发，避免一次导入几百个文件时
+    /// 拉起同样多的进程把 CPU/磁盘打满。
+    private let metadataQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "Movie3D Studio.metadata"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
+    private var pendingSave: DispatchWorkItem?
+    private var saveScheduled = false
     private(set) var autoThrottleShare: Double = 1.0
     private var autoThrottleTimer: Timer?
     private var autoThrottlePolicy = AutoThrottlePolicy()
@@ -94,6 +105,11 @@ final class AppModel {
         store = StateStore()
         let state = store.load()
         settings = state.settings
+        // 旧状态没有这个字段：默认限制到 8K 宽，避免 6K/8K 源片生成
+        // Quest 3 解不动的超宽 SBS。用户可在设置里改成“自动”或其它宽度。
+        if settings.maxOutputWidth == nil {
+            settings.maxOutputWidth = 7680
+        }
         jobs = state.jobs
         presets = state.presets
         stream = StreamService(serverURL: serverURL)
@@ -154,11 +170,27 @@ final class AppModel {
     // MARK: - Persistence
 
     func save() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        saveScheduled = false
         store.save(PersistedState(settings: settings, jobs: jobs, presets: presets))
     }
 
+    /// 批量导入时每个 ffprobe 都会带回一点新信息；如果每回来一个就全量写
+    /// state.json，几百个文件会变成几百次主线程磁盘写。这里合并成最多每秒一次。
+    private func scheduleSave(after delay: TimeInterval = 1.0) {
+        saveScheduled = true
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.saveScheduled else { return }
+            self.save()
+        }
+        pendingSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     /// 临时提示只显示几秒，避免“已完成/已添加”一直占着状态栏。
-    private func showToast(_ message: String) {
+    func showToast(_ message: String) {
         toastToken += 1
         let token = toastToken
         toast = message
@@ -217,7 +249,8 @@ final class AppModel {
         for url in urls {
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                added += addFolderInternal(url, recursive: settings.recursiveDefault)
+                // 文件夹可能很大，枚举放到后台，避免按钮点下后主线程冻结。
+                addFolder(url)
                 continue
             }
             guard PathRules.isCandidate(url) else { continue }
@@ -248,43 +281,45 @@ final class AppModel {
         }
     }
 
-    @discardableResult
-    func addFolderInternal(_ url: URL, recursive: Bool) -> Int {
-        let options: FileManager.DirectoryEnumerationOptions = recursive
-            ? [.skipsHiddenFiles]
-            : [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
-        guard let enumerator = FileManager.default.enumerator(
-            at: url, includingPropertiesForKeys: [.isRegularFileKey], options: options) else {
-            return 0
+    /// 后台递归扫描文件夹，完成后回到主线程一次性入队。扫描期间不阻塞界面。
+    /// 「添加文件夹」的语义就是把这个文件夹里（含所有子文件夹）的视频都加进来。
+    func addFolder(_ url: URL) {
+        showToast("正在扫描文件夹…")
+        Task.detached(priority: .userInitiated) {
+            let found = FolderScan.candidates(in: url, recursive: true)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if found.isEmpty {
+                    self.showToast("没有找到可转换的视频")
+                } else {
+                    self.addFiles(found)
+                }
+            }
         }
-        var found: [URL] = []
-        for case let file as URL in enumerator where PathRules.isCandidate(file) {
-            found.append(file)
-        }
-        found.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        let before = jobs.count
-        addFiles(found)
-        return jobs.count - before
     }
 
     private func probeMetadata(jobID: UUID) {
         guard let job = jobs.first(where: { $0.id == jobID }) else { return }
         let path = job.sourcePath
         let ffprobe = PathRules.expand(settings.ffprobePath)
-        Task.detached(priority: .utility) { [self, path, ffprobe] in
+        metadataQueue.addOperation { [weak self] in
             let result = try? MetadataProbe.probe(path: path, ffprobe: ffprobe)
-            await MainActor.run {
-                guard let index = self.jobs.firstIndex(where: { $0.id == jobID }) else { return }
-                if let meta = result {
-                    self.jobs[index].meta = meta
-                } else {
-                    self.jobs[index].state = .failed
-                    self.jobs[index].errorMessage = "无法读取视频信息（文件损坏或路径不可访问）"
-                    self.jobs[index].finishedAt = Date()
-                }
-                self.save()
+            Task { @MainActor [weak self] in
+                self?.applyProbeResult(jobID: jobID, result: result)
             }
         }
+    }
+
+    private func applyProbeResult(jobID: UUID, result: VideoMeta?) {
+        guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        if let meta = result {
+            jobs[index].meta = meta
+        } else if jobs[index].state == .queued {
+            jobs[index].state = .failed
+            jobs[index].errorMessage = "无法读取视频信息（文件损坏或路径不可访问）"
+            jobs[index].finishedAt = Date()
+        }
+        scheduleSave()
     }
 
     private func resolvedOutputURL(for source: URL,

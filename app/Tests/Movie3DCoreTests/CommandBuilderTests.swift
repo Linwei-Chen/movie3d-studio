@@ -123,6 +123,32 @@ struct CommandBuilderTests {
         #expect(errors.contains { $0.contains("-o") })
     }
 
+    @Test("专家参数不能覆盖批大小、分辨率和输出上限")
+    func validationRejectsSafetyOverrides() {
+        var options = ConversionOptions()
+        options.extraArgs = "--batch-size 16 --resolution=1080 "
+            + "--max-output-width 12288 --max-output-height=4320"
+        let errors = CommandBuilder.validate(options)
+        for flag in ["--batch-size", "--resolution",
+                     "--max-output-width", "--max-output-height"] {
+            #expect(errors.contains { $0.contains(flag) })
+        }
+    }
+
+    @Test("1079 的深度分辨率按 14 对齐后仍触发限批")
+    func depthThresholdRoundsLikeEngine() {
+        var options = ConversionOptions()
+        options.batchSize = 16
+        options.resolution = 1079
+        let args = CommandBuilder.iw3Arguments(options: options,
+                                               input: "/tmp/in.mp4",
+                                               output: "/tmp/out.mp4",
+                                               sourceWidth: 1920,
+                                               sourceHeight: 1080,
+                                               maxOutputWidth: 0)
+        #expect(value("--batch-size", in: args) == "1")
+    }
+
     @Test("起止时间格式校验")
     func validationChecksTimeFormat() {
         var options = ConversionOptions()

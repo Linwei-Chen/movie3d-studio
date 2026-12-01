@@ -46,13 +46,14 @@ public enum OutputLayout: String, Codable, CaseIterable, Sendable {
 }
 
 public enum VideoCodecChoice: String, Codable, CaseIterable, Sendable {
-    case auto, libx264, hevc_videotoolbox, h264_videotoolbox
+    case auto, hevc_videotoolbox, libsvtav1, libx264, h264_videotoolbox
 
     public var displayName: String {
         switch self {
         case .auto: return "自动（4K 用 HEVC）"
-        case .libx264: return "H.264（软件，兼容最好）"
         case .hevc_videotoolbox: return "HEVC（硬件，4K 推荐）"
+        case .libsvtav1: return "AV1（软件，体积最小）"
+        case .libx264: return "H.264（软件，兼容最好）"
         case .h264_videotoolbox: return "H.264（硬件，画质一般）"
         }
     }
@@ -67,6 +68,9 @@ public struct ConversionOptions: Codable, Equatable, Sendable {
     public var batchSize: Int = 16
     public var maxFPS: Double = 60
     public var resolution: Int? = nil
+    /// 成片总宽度上限（SBS 会算上左右两眼的宽度）。
+    /// nil = 跟随设置；0 = 不限制；>0 = 超过时先缩放到一半宽度再转换。
+    public var maxOutputWidth: Int? = nil
     public var videoCodec: VideoCodecChoice = .auto
     public var encoderPreset: String = "medium"
     public var emaNormalize: Bool = true
@@ -257,6 +261,9 @@ public struct Preset: Identifiable, Codable, Equatable {
         var preview = standard
         preview.crf = 26
         preview.resolution = 1080
+        // 1080p 深度模型的注意力矩阵单帧约 2.8 GB，16 帧批会到 45 GB 以上。
+        // 只限批大小，不降成片分辨率；预览仍跟随全局 8K 上限。
+        preview.batchSize = 1
         preview.endTime = "00:05:00"
 
         var quality = standard
@@ -330,7 +337,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var collisionPolicy: CollisionPolicy = .autoRename
 
     public var defaultPresetID: String = "standard"
-    public var recursiveDefault: Bool = false
+    /// 成片最大宽度。nil 表示旧状态文件，加载时会迁移成 7680；
+    /// 0 表示不限制；>0 表示超过时先缩放再转换。
+    public var maxOutputWidth: Int? = nil
     public var failurePolicy: FailurePolicy = .skip
     public var preventSleep: Bool = true
     /// 平均 GPU 占用比例（0.01–1.0）。nil 表示旧状态文件，按 100% 处理。

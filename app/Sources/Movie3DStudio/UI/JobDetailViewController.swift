@@ -42,12 +42,16 @@ final class JobDetailViewController: NSViewController {
     }()
     private let crfValue = Theme.mono("20", size: 11, color: .labelColor)
     private let batchValue = Theme.mono("16", size: 11, color: .labelColor)
+    private let batchHintLabel = Theme.label("16 是本机实测甜点", size: 10,
+                                             color: .tertiaryLabelColor)
     private let fpsValueLabel = Theme.mono("60", size: 11, color: .labelColor)
 
     private let depthPopup = Theme.popup(["Any_V2_S", "Distill_Any_S", "Any_V3_Mono", "VDA_Stream_S"])
     private let methodPopup = Theme.popup(["row_flow", "row_flow_v3", "row_flow_sym", "mlbw_l4"])
     private let layoutPopup = Theme.popup(OutputLayout.allCases.map(\.displayName))
     private let resolutionPopup = Theme.popup(["跟随源片", "1080p", "1440p", "2160p"])
+    private let outputLimitPopup = Theme.popup(
+        ["跟随设置", "自动（不限制）", "8K · 7680", "6K · 5760", "4K · 3840"])
     private let codecPopup = Theme.popup(VideoCodecChoice.allCases.map(\.displayName))
 
     private let emaCheck = Theme.checkbox("时序归一化（减少闪烁）", target: nil, action: nil)
@@ -83,6 +87,10 @@ final class JobDetailViewController: NSViewController {
     private var timer: Timer?
     private var lastLog = ""
     private var lastEnabled: Bool?
+    /// 任务级自定义成片宽度；不在预设的 0/5760/7680/3840 列表里时使用。
+    private var customOutputWidth: Int?
+    /// 切到 1080p 深度前用户设置的批大小，切回低分辨率时恢复。
+    private var batchBeforeDepthCap: Int?
 
     init(model: AppModel, jobID: UUID) {
         self.model = model
@@ -148,8 +156,8 @@ final class JobDetailViewController: NSViewController {
         buildCards()
         optionControls = [presetPopup, divergenceSlider, convergenceSlider, crfStepper,
                           batchStepper, fpsStepper, depthPopup, methodPopup, layoutPopup,
-                          resolutionPopup, codecPopup, emaCheck, sceneCheck, ttaCheck,
-                          streamCheck, startField, endField, extraField]
+                          resolutionPopup, outputLimitPopup, codecPopup, emaCheck, sceneCheck,
+                          ttaCheck, streamCheck, startField, endField, extraField]
 
         if let job {
             loadControls(job)
@@ -191,6 +199,8 @@ final class JobDetailViewController: NSViewController {
         presetPopup.target = self
         presetPopup.action = #selector(presetChanged)
         presetPopup.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        resolutionPopup.target = self
+        resolutionPopup.action = #selector(resolutionChanged)
 
         divergenceSlider.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
         convergenceSlider.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
@@ -206,26 +216,35 @@ final class JobDetailViewController: NSViewController {
              Theme.label("越小越清晰、文件越大", size: 10, color: .tertiaryLabelColor),
              Layout.spacer()], spacing: 8)
         let batchRow = Layout.horizontalStack(
-            [fieldLabel("批大小"), batchStepper, batchValue,
-             Theme.label("16 是本机实测甜点", size: 10, color: .tertiaryLabelColor),
+            [fieldLabel("批大小"), batchStepper, batchValue, batchHintLabel,
              Layout.spacer()], spacing: 8)
         let fpsRow = Layout.horizontalStack(
             [fieldLabel("最大帧率"), fpsStepper, fpsValueLabel, Layout.spacer()], spacing: 8)
 
-        for popup in [depthPopup, methodPopup, layoutPopup, resolutionPopup, codecPopup] {
+        for popup in [depthPopup, methodPopup, layoutPopup, resolutionPopup, outputLimitPopup, codecPopup] {
             popup.widthAnchor.constraint(equalToConstant: 260).isActive = true
         }
         let depthRow = Layout.horizontalStack([fieldLabel("深度模型"), depthPopup, Layout.spacer()], spacing: 8)
         let methodRow = Layout.horizontalStack([fieldLabel("合成方法"), methodPopup, Layout.spacer()], spacing: 8)
         let layoutRow = Layout.horizontalStack([fieldLabel("输出格式"), layoutPopup, Layout.spacer()], spacing: 8)
-        let resolutionRow = Layout.horizontalStack([fieldLabel("输出分辨率"), resolutionPopup, Layout.spacer()], spacing: 8)
-        let codecRow = Layout.horizontalStack([fieldLabel("编码器"), codecPopup, Layout.spacer()], spacing: 8)
+        let resolutionRow = Layout.horizontalStack(
+            [fieldLabel("深度计算高度"), resolutionPopup,
+             Theme.label("只影响深度模型，不改变成片尺寸", size: 10, color: .tertiaryLabelColor),
+             Layout.spacer()], spacing: 8)
+        let outputLimitRow = Layout.horizontalStack(
+            [fieldLabel("成片宽度上限"), outputLimitPopup,
+             Theme.label("超限时先用 Lanczos 缩放再转换", size: 10, color: .tertiaryLabelColor),
+             Layout.spacer()], spacing: 8)
+        let codecRow = Layout.horizontalStack(
+            [fieldLabel("编码器"), codecPopup,
+             Theme.label("4K+ 默认硬件 HEVC，码率按分辨率和 CRF 自动折算", size: 10, color: .tertiaryLabelColor),
+             Layout.spacer()], spacing: 8)
 
         startField.widthAnchor.constraint(equalToConstant: 110).isActive = true
         endField.widthAnchor.constraint(equalToConstant: 110).isActive = true
         extraField.widthAnchor.constraint(greaterThanOrEqualToConstant: 380).isActive = true
-        extraField.placeholderString = "原样传给 iw3；GPU 预算模式下 --max-workers 会被忽略"
-        extraField.toolTip = "原样传给 iw3。为让 GPU 预算（含运行中切档）准确生效，App 会强制串行提交，专家参数里的 --max-workers 会被改为 0，并在任务详情里提示；需要并行请改用命令行。"
+        extraField.placeholderString = "原样传给 iw3；批大小/分辨率/成片上限请用上方控件"
+        extraField.toolTip = "原样传给 iw3。批大小、深度分辨率、成片宽高上限由上方控件和显存保护逻辑管理，不允许在专家参数里覆盖；--max-workers 在 GPU 预算模式下会被改为 0。"
         let timeRow = Layout.horizontalStack(
             [fieldLabel("起止时间"), startField,
              Theme.label("到", size: 11, color: .secondaryLabelColor), endField,
@@ -238,7 +257,7 @@ final class JobDetailViewController: NSViewController {
 
         let optionsStack = Layout.verticalStack([
             presetRow, divergenceRow, convergenceRow, crfRow, batchRow, fpsRow,
-            depthRow, methodRow, layoutRow, resolutionRow, codecRow,
+            depthRow, methodRow, layoutRow, resolutionRow, outputLimitRow, codecRow,
             emaCheck, sceneCheck, ttaCheck, streamCheck,
             timeRow, extraRow, applyRow,
         ], spacing: 9)
@@ -315,6 +334,7 @@ final class JobDetailViewController: NSViewController {
 
     private func loadControls(_ job: Job) {
         let options = job.options
+        batchBeforeDepthCap = nil
         presetPopup.removeAllItems()
         presetPopup.addItems(withTitles: model.presets.map(\.name))
         if let index = model.presets.firstIndex(where: { $0.name == job.presetName }) {
@@ -329,6 +349,7 @@ final class JobDetailViewController: NSViewController {
         methodPopup.selectItem(at: max(0, options.methodChoices.firstIndex(of: options.method) ?? 0))
         layoutPopup.selectItem(at: max(0, OutputLayout.allCases.firstIndex(of: options.outputLayout) ?? 0))
         resolutionPopup.selectItem(at: resolutionIndex(options.resolution))
+        selectOutputLimit(options.maxOutputWidth)
         codecPopup.selectItem(at: max(0, VideoCodecChoice.allCases.firstIndex(of: options.videoCodec) ?? 0))
         emaCheck.state = options.emaNormalize ? .on : .off
         sceneCheck.state = options.sceneDetect ? .on : .off
@@ -343,10 +364,55 @@ final class JobDetailViewController: NSViewController {
     }
 
     private func setControlsEnabled(_ enabled: Bool) {
-        guard lastEnabled != enabled else { return }
-        lastEnabled = enabled
-        for control in optionControls {
-            control.isEnabled = enabled
+        if lastEnabled != enabled {
+            lastEnabled = enabled
+            for control in optionControls {
+                control.isEnabled = enabled
+            }
+        }
+        updateBatchControl()
+    }
+
+    /// 1080p 深度输入会固定批大小为 1；这里让界面显示实际值，
+    /// 避免用户看到 16、实际却跑 1。
+    private func updateBatchControl() {
+        let resolution = resolutionValue(resolutionPopup.indexOfSelectedItem)
+        let rounded = resolution.map { (($0 + 13) / 14) * 14 }
+        let capped = (rounded ?? 0) >= 1080
+        if capped {
+            if batchStepper.doubleValue > 1 {
+                batchBeforeDepthCap = Int(batchStepper.doubleValue)
+            }
+            batchStepper.doubleValue = 1
+            batchValue.stringValue = "1"
+            batchHintLabel.stringValue = "高分辨率深度固定 1 帧（显存保护）"
+            batchHintLabel.textColor = .systemOrange
+        } else {
+            if let saved = batchBeforeDepthCap {
+                batchStepper.doubleValue = Double(saved)
+                batchBeforeDepthCap = nil
+            }
+            batchValue.stringValue = "\(Int(batchStepper.doubleValue))"
+            batchHintLabel.stringValue = "16 是本机实测甜点"
+            batchHintLabel.textColor = .tertiaryLabelColor
+        }
+        batchStepper.isEnabled = (lastEnabled ?? true) && !capped
+    }
+
+    private static let standardOutputWidths = [0, 7680, 5760, 3840]
+
+    /// 保留任务级自定义宽度，避免打开详情再应用时被重置成“跟随设置”。
+    private func selectOutputLimit(_ value: Int?) {
+        while outputLimitPopup.numberOfItems > 5 {
+            outputLimitPopup.removeItem(at: 5)
+        }
+        if let value, !Self.standardOutputWidths.contains(value) {
+            customOutputWidth = value
+            outputLimitPopup.addItem(withTitle: "自定义 · \(value)")
+            outputLimitPopup.selectItem(at: 5)
+        } else {
+            customOutputWidth = nil
+            outputLimitPopup.selectItem(at: outputLimitIndex(value))
         }
     }
 
@@ -376,6 +442,28 @@ final class JobDetailViewController: NSViewController {
         }
     }
 
+    /// 0 = 跟随设置；1 = 不限制；2/3/4 = 8K/6K/4K 宽度上限。
+    private func outputLimitIndex(_ value: Int?) -> Int {
+        switch value {
+        case nil: return 0
+        case 0: return 1
+        case 7680: return 2
+        case 5760: return 3
+        case 3840: return 4
+        default: return 0
+        }
+    }
+
+    private func outputLimitValue(_ index: Int) -> Int? {
+        switch index {
+        case 1: return 0
+        case 2: return 7680
+        case 3: return 5760
+        case 4: return 3840
+        default: return nil
+        }
+    }
+
     private func readOptions() -> ConversionOptions {
         var options = job?.options ?? ConversionOptions()
         options.divergence = divergenceSlider.doubleValue
@@ -396,6 +484,11 @@ final class JobDetailViewController: NSViewController {
             options.videoCodec = codec
         }
         options.resolution = resolutionValue(resolutionPopup.indexOfSelectedItem)
+        if outputLimitPopup.indexOfSelectedItem == 5 {
+            options.maxOutputWidth = customOutputWidth
+        } else {
+            options.maxOutputWidth = outputLimitValue(outputLimitPopup.indexOfSelectedItem)
+        }
         options.emaNormalize = emaCheck.state == .on
         options.sceneDetect = sceneCheck.state == .on
         options.tta = ttaCheck.state == .on
@@ -453,6 +546,11 @@ final class JobDetailViewController: NSViewController {
     }
 
     @objc private func stepperChanged() {
+        updateValueLabels()
+    }
+
+    @objc private func resolutionChanged() {
+        updateBatchControl()
         updateValueLabels()
     }
 

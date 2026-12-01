@@ -1,5 +1,4 @@
 import AppKit
-import UniformTypeIdentifiers
 import Movie3DCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -101,25 +100,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func addVideos() {
-        let panel = NSOpenPanel()
-        panel.message = "选择要转换为 3D 的视频"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = videoTypes()
-        if panel.runModal() == .OK {
-            AppModel.shared.addFiles(panel.urls)
+        guard let root = windowController?.contentViewController else { return }
+        ImportBrowser.present(mode: .videos, from: root) { urls in
+            AppModel.shared.addFiles(urls)
         }
     }
 
     @objc private func addFolder() {
-        let panel = NSOpenPanel()
-        panel.message = "选择包含视频的文件夹"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            AppModel.shared.addFolderInternal(url, recursive: AppModel.shared.settings.recursiveDefault)
+        guard let root = windowController?.contentViewController else { return }
+        ImportBrowser.present(mode: .folder, from: root) { urls in
+            guard let url = urls.first else { return }
+            AppModel.shared.addFolder(url)
         }
     }
 
@@ -140,15 +131,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let root = window.contentViewController else { return }
         let controller = EnvironmentViewController(model: AppModel.shared)
         root.presentAsSheet(controller)
-    }
-
-    private func videoTypes() -> [UTType] {
-        var types: [UTType] = [.movie, .video, .mpeg4Movie, .quickTimeMovie, .mpeg2Video]
-        for ext in ["mkv", "ts", "m2ts", "avi", "webm", "wmv", "flv", "3gp", "ogv"] {
-            if let type = UTType(filenameExtension: ext), !types.contains(type) {
-                types.append(type)
-            }
-        }
-        return types
     }
 }

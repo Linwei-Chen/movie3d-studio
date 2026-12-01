@@ -166,13 +166,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc private func addVideos() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.message = "选择要转换为 3D 的视频"
-        if panel.runModal() == .OK {
-            model.addFiles(panel.urls)
+        ImportBrowser.present(mode: .videos, from: self) { [weak self] urls in
+            self?.model.addFiles(urls)
         }
     }
 }

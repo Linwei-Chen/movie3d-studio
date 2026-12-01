@@ -91,17 +91,94 @@ def set_throttle(value):
     log(f"[bridge] throttle: {THROTTLE_RATIO:.2f}")
 
 
-def throttle_batch_size(args, ratio):
-    """按占空比缩小推理批大小，让每次 GPU 工作更短、更均匀。
+HARDWARE_VIDEO_CODECS = {"hevc_videotoolbox", "h264_videotoolbox"}
+# App 的预设名（x264/x265 风格）→ SVT-AV1 的 preset 数字。
+# SVT 在 4K 以上会自己把上限卡到 9，所以 8/10 在 8K 实际都是 9。
+SVT_PRESETS = {
+    "ultrafast": "12",
+    "veryfast": "11",
+    "faster": "10",
+    "fast": "10",
+    "medium": "8",
+    "slow": "6",
+    "slower": "4",
+    "veryslow": "2",
+}
 
-    iw3 的批大小是 16 帧时，一批约 0.2–0.3 秒；低档位如果只靠睡眠，
-    会形成“满载半秒、停几秒”的长脉冲。这里把批大小一起缩小：
-    50% → 4 帧，25% → 2 帧，10% → 1 帧，GPU 忙碌片段缩短到几十毫秒。
+
+def apply_hardware_bitrate(options, video_codec, bitrate):
+    """VideoToolbox 不认 CRF，给它补上平均码率（b）。
+
+    不补的话 ffmpeg 会按分辨率给一个极高的默认码率：实测 7680×2160
+    的 HEVC 达到 54 Mbps，6 分钟视频 2.5 GB。
+    """
+    if video_codec not in HARDWARE_VIDEO_CODECS:
+        return options
+    try:
+        value = int(bitrate)
+    except (TypeError, ValueError):
+        return options
+    if value <= 0:
+        return options
+    result = dict(options or {})
+    result["b"] = str(value)
+    return result
+
+
+def apply_av1_options(options, video_codec, crf, preset):
+    """iw3 没给 SVT-AV1 传参数；补上 CRF 和 preset。"""
+    if video_codec != "libsvtav1":
+        return options
+    result = dict(options or {})
+    try:
+        crf_value = int(crf)
+    except (TypeError, ValueError):
+        crf_value = 30
+    result["crf"] = str(min(max(crf_value, 0), 63))
+    result["preset"] = SVT_PRESETS.get(str(preset or "medium").lower(), "9")
+    return result
+
+
+def apply_codec_options(options, video_codec, bitrate=None, crf=20, preset="medium"):
+    """按编码器补齐 iw3 没传的选项；软件编码器保持原样。"""
+    options = apply_hardware_bitrate(options, video_codec, bitrate)
+    return apply_av1_options(options, video_codec, crf, preset)
+
+
+def install_codec_options(bitrate, crf, preset):
+    """Monkey-patch iw3 的编码选项构造函数；不改上游源码。"""
+    try:
+        import iw3.utils as iw3_utils
+    except Exception:  # noqa: BLE001
+        return
+    original = getattr(iw3_utils, "make_video_codec_option", None)
+    if not callable(original):
+        log("[bridge] warning: iw3.utils.make_video_codec_option 不存在，"
+            "跳过码率/AV1 参数补丁")
+        return
+    if getattr(original, "_movie3d_codec_options_patched", False):
+        return
+
+    def patched(args, input_path=None):
+        options = original(args, input_path)
+        return apply_codec_options(options, args.video_codec, bitrate, crf, preset)
+
+    patched._movie3d_codec_options_patched = True
+    iw3_utils.make_video_codec_option = patched
+    log(f"[bridge] codec options: bitrate={bitrate}, crf={crf}, preset={preset}")
+
+
+def throttle_batch_size(args, ratio):
+    """限速时把批大小压到 1 帧，让每次 GPU 工作尽量短。
+
+    “占用百分比”是平均占空比，不是把 GPU 锁在某个频率。真正的最小
+    调度单位是一帧：批越大，满载脉冲越长。50% 用 4 帧批时会出现
+    “忙 1 秒、停 1 秒”的大方块；改成 1 帧后变成很多个短脉冲，
+    在任务管理器里更接近一条平稳的低负载线。
     100% 保持用户原本的批大小不变。
     """
     out = list(args)
     original = None
-    effective = None
     target_index = None
     target_is_equals = False
     # 只看最后一个 --batch-size，和 argparse 的“后者覆盖前者”一致；
@@ -123,13 +200,13 @@ def throttle_batch_size(args, ratio):
                 return out, None, None
     if target_index is None:
         return out, None, None
-    if ratio < 0.999:
-        effective = max(1, min(original, int(round(8 * ratio))))
+    effective = effective_batch_size(original, ratio) if original is not None else None
+    if effective is not None and effective != original:
         if target_is_equals:
             out[target_index] = f"--batch-size={effective}"
         else:
             out[target_index] = str(effective)
-    return out, original, effective
+    return out, original, effective if effective != original else None
 
 
 def effective_batch_size(original, ratio):
@@ -137,7 +214,58 @@ def effective_batch_size(original, ratio):
         return None
     if ratio >= 0.999:
         return original
-    return max(1, min(original, int(round(8 * ratio))))
+    # 任何限速档位都用 1 帧批：脉冲宽度等于单帧 GPU 时间，已经是最小值。
+    return 1
+
+
+def _last_option(args, name):
+    """返回最后一个 --name 的 (index, is_equals, value)，与 argparse 一致。"""
+    found = None
+    for i, arg in enumerate(args):
+        if arg == name and i + 1 < len(args):
+            found = (i, False, args[i + 1])
+        elif arg.startswith(name + "="):
+            found = (i, True, arg.split("=", 1)[1])
+    return found
+
+
+def cap_depth_batch(args, limit=1, threshold=1080):
+    """按最终 args 里的 --resolution 再兜底一次深度批大小。
+
+    Swift 侧已经按 options.resolution 限批，但专家参数、旧任务 JSON 或手工
+    构造的 job 仍可能带 --resolution 1080 + --batch-size 16。这里解析最终
+    参数（后出现的覆盖前面的），把 1080p 级深度批压到 1，避免注意力矩阵
+    再涨到 45 GB 以上。
+    """
+    resolution = _last_option(args, "--resolution")
+    if resolution is None:
+        return list(args), None, None
+    try:
+        resolution = int(resolution[2])
+    except (TypeError, ValueError):
+        return list(args), None, None
+    rounded = ((resolution + 13) // 14) * 14
+    if rounded < threshold:
+        return list(args), None, None
+
+    batch = _last_option(args, "--batch-size")
+    if batch is None:
+        return list(args), None, None
+    try:
+        original = int(batch[2])
+    except (TypeError, ValueError):
+        return list(args), None, None
+    desired = min(original, limit)
+    if desired == original:
+        return list(args), original, None
+
+    out = list(args)
+    index, is_equals, _ = batch
+    if is_equals:
+        out[index] = f"--batch-size={desired}"
+    else:
+        out[index + 1] = str(desired)
+    return out, original, desired
 
 
 def plan_batch_resize(current_size, queued, desired):
@@ -649,8 +777,15 @@ def main():
 
         from iw3.utils import create_parser, iw3_main, set_state_args  # noqa: E402
 
-        args, batch_before, batch_after = throttle_batch_size(
-            list(job.get("args") or []), THROTTLE_RATIO)
+        install_codec_options(job.get("video_bitrate"),
+                              job.get("video_crf"),
+                              job.get("video_preset"))
+
+        args, depth_before, depth_after = cap_depth_batch(
+            list(job.get("args") or []))
+        if depth_before is not None and depth_after is not None:
+            log(f"[bridge] depth batch-size {depth_before} -> {depth_after}")
+        args, batch_before, batch_after = throttle_batch_size(args, THROTTLE_RATIO)
         ORIGINAL_BATCH_SIZE = batch_before if batch_before is not None else 2
         LIVE_BATCH_RESIZE = "--compile" not in args
         if batch_before is not None and batch_after is not None:

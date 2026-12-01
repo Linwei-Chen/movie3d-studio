@@ -17,9 +17,13 @@ final class SettingsViewController: NSViewController {
     private let outputDirField = Theme.textField(mono: true)
     private let namingField = Theme.textField(mono: true)
     private let collisionPopup = Theme.popup(CollisionPolicy.allCases.map(\.displayName))
+    private let maxWidthPopup = Theme.popup([])
+    private let maxWidthField = Theme.textField("7680", mono: true)
+    /// 0 = 不限制；-1 = 自定义（读右侧输入框）。
+    private static let maxWidthValues = [0, 7680, 5760, 3840, -1]
+    private static let maxWidthTitles = ["自动（不限制）", "8K · 7680", "6K · 5760", "4K · 3840", "自定义…"]
 
     private let presetPopup = Theme.popup([])
-    private let recursiveCheck = Theme.checkbox("选择文件夹时包含子文件夹", target: nil, action: nil)
     private let failurePopup = Theme.popup(FailurePolicy.allCases.map(\.displayName))
     private let sleepCheck = Theme.checkbox("转换时防止 Mac 休眠", target: nil, action: nil)
 
@@ -103,19 +107,31 @@ final class SettingsViewController: NSViewController {
             [fieldLabel("命名模板"), namingField], spacing: 10)
         namingField.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
         let namingHint = Theme.label("可用 {name} {preset} {date}", size: 10, color: .tertiaryLabelColor)
+        maxWidthPopup.addItems(withTitles: Self.maxWidthTitles)
+        maxWidthPopup.target = self
+        maxWidthPopup.action = #selector(maxWidthChoiceChanged)
+        maxWidthPopup.toolTip = "成片总宽度上限。6K/8K 等宽源片会先用 Lanczos 缩放到一半宽度再转换，避免超过 Quest 3 的 8K 解码上限；自动 = 不缩放。"
+        maxWidthField.widthAnchor.constraint(equalToConstant: 76).isActive = true
+        maxWidthField.placeholderString = "宽度"
+        maxWidthField.toolTip = "自定义成片宽度（像素），建议填偶数。"
+        let maxWidthRow = Layout.horizontalStack(
+            [fieldLabel("成片宽度上限"), maxWidthPopup, maxWidthField,
+             Theme.label("px", size: 11, color: .secondaryLabelColor), Layout.spacer()],
+            spacing: 8
+        )
         scrollStack.add(makeCard(title: "输出", rows: [
             Layout.horizontalStack([fieldLabel("输出位置"), outputModePopup], spacing: 10),
             outDirRow,
             namingRow,
             namingHint,
             Layout.horizontalStack([fieldLabel("同名文件"), collisionPopup], spacing: 10),
+            maxWidthRow,
         ]))
 
         let presetRow = Layout.horizontalStack([fieldLabel("默认预设"), presetPopup], spacing: 10)
         let failureRow = Layout.horizontalStack([fieldLabel("任务失败时"), failurePopup], spacing: 10)
         scrollStack.add(makeCard(title: "队列", rows: [
             presetRow,
-            recursiveCheck,
             failureRow,
             sleepCheck,
             Theme.label("同一时间只跑一个任务，避免多个进程抢同一块 GPU。", size: 11, color: .secondaryLabelColor),
@@ -196,7 +212,15 @@ final class SettingsViewController: NSViewController {
         outputDirField.stringValue = PathRules.expand(settings.outputDir)
         namingField.stringValue = settings.namingTemplate
         collisionPopup.selectItem(at: CollisionPolicy.allCases.firstIndex(of: settings.collisionPolicy) ?? 0)
-        recursiveCheck.state = settings.recursiveDefault ? .on : .off
+        let widthLimit = settings.maxOutputWidth ?? 7680
+        if let index = Self.maxWidthValues.firstIndex(of: widthLimit), index < 4 {
+            maxWidthPopup.selectItem(at: index)
+            maxWidthField.stringValue = ""
+        } else {
+            maxWidthPopup.selectItem(at: 4)
+            maxWidthField.stringValue = "\(widthLimit)"
+        }
+        updateMaxWidthFieldState()
         failurePopup.selectItem(at: FailurePolicy.allCases.firstIndex(of: settings.failurePolicy) ?? 0)
         sleepCheck.state = settings.preventSleep ? .on : .off
         portField.stringValue = String(settings.streamPort)
@@ -235,13 +259,11 @@ final class SettingsViewController: NSViewController {
     @objc private func choosePath(_ sender: NSButton) {
         let index = sender.tag
         guard index >= 0, index < pathFields.count else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = !pathIsDirectory[index]
-        panel.canChooseDirectories = pathIsDirectory[index]
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = pathIsDirectory[index]
-        if panel.runModal() == .OK, let url = panel.url {
-            pathFields[index].stringValue = url.path
+        let current = URL(fileURLWithPath: pathFields[index].stringValue)
+        let mode: ImportBrowserMode = pathIsDirectory[index] ? .folder : .anyFile
+        ImportBrowser.present(mode: mode, from: self, initialDirectory: current) { [weak self] urls in
+            guard let self, let url = urls.first else { return }
+            self.pathFields[index].stringValue = url.path
         }
     }
 
@@ -278,7 +300,17 @@ final class SettingsViewController: NSViewController {
         settings.outputDir = outputDirField.stringValue
         settings.namingTemplate = namingField.stringValue
         settings.collisionPolicy = CollisionPolicy.allCases[max(0, collisionPopup.indexOfSelectedItem)]
-        settings.recursiveDefault = recursiveCheck.state == .on
+        let widthIndex = maxWidthPopup.indexOfSelectedItem
+        if widthIndex == 4 {
+            let raw = Int(maxWidthField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 7680
+            var width = max(1280, min(16384, raw))
+            width -= width % 2
+            settings.maxOutputWidth = width
+        } else if Self.maxWidthValues.indices.contains(widthIndex) {
+            settings.maxOutputWidth = Self.maxWidthValues[widthIndex]
+        } else {
+            settings.maxOutputWidth = 7680
+        }
         settings.failurePolicy = FailurePolicy.allCases[max(0, failurePopup.indexOfSelectedItem)]
         settings.preventSleep = sleepCheck.state == .on
         settings.streamPort = port
@@ -297,6 +329,14 @@ final class SettingsViewController: NSViewController {
         alert.messageText = "设置已保存"
         alert.informativeText = "引擎路径变更后会重新检测环境。"
         alert.runModal()
+    }
+
+    @objc private func maxWidthChoiceChanged() {
+        updateMaxWidthFieldState()
+    }
+
+    private func updateMaxWidthFieldState() {
+        maxWidthField.isEnabled = maxWidthPopup.indexOfSelectedItem == 4
     }
 
     @objc private func checkEnvironment() {
